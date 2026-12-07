@@ -9,7 +9,9 @@ entry, but the physical history before it is never removed, so long sessions
 leave files of tens or hundreds of megabytes even though the model only receives
 the summary plus the retained tail. `/purge` closes that gap: it restructures the
 file so that it starts at the last compaction, without changing the context pi
-rebuilds from it.
+rebuilds from it. Planning, rewriting and verification process JSONL one line
+at a time, so even files larger than Node.js's roughly 512 MiB string limit
+can be purged without holding their entire history in memory.
 
 ## Install
 
@@ -65,14 +67,16 @@ reported both in the confirmation dialog and in the final report.
 streaming, because a concurrent append would invalidate the rewrite. The
 transaction is:
 
-1. a backup is copied next to the session file (`<session>.jsonl.purge-backup`);
+1. the file is checked for concurrent changes and a backup is copied next to it
+   (`<session>.jsonl.purge-backup`);
 2. the file is checked again for concurrent changes;
-3. the purged content is written to a temp file, flushed, and renamed over the
-   session file (pi appends by path, so no file descriptor is left behind);
-4. the result is re-read and verified: header unchanged, every line valid JSON,
-   no lost or duplicated entry, no dangling parent;
-5. only then the backup is deleted. Any failure restores the backup and reports
-   what happened.
+3. the purged content is streamed from the backup into a temp file, flushed,
+   and renamed over the session file after a final concurrency check (pi
+   appends by path, so no file descriptor is left behind);
+4. the result is re-read line by line and verified: header unchanged, no lost
+   or duplicated entry, no dangling parent;
+5. only then the backup is deleted. A failure before replacement leaves the
+   original file untouched; a verification failure restores the backup.
 
 ## After the purge
 

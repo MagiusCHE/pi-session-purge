@@ -22,6 +22,7 @@ compattate.
 
 - `pnpm install` — solo pnpm
 - `pnpm test` / `pnpm test:watch` — suite (`node --test`)
+- `PI_PURGE_LARGE_TEST=1 pnpm test` — include la variante di regressione con input e output superiori a 512 MiB
 - `pnpm typecheck` — `tsc --noEmit`
 - `pnpm format` / `pnpm format:check` — prettier
 - `pi -e .` — prova l'estensione senza installarla
@@ -40,8 +41,8 @@ compattate.
 
 - `index.ts` — estensione pi: registra `/purge`, dialogo di conferma,
   transazione, notifiche
-- `src/purge.ts` — pianificazione e serializzazione pure (nessun I/O)
-- `src/session-file.ts` — snapshot, backup, scrittura atomica, verifica
+- `src/purge.ts` — pianificazione pura su metadati delle righe e serializzazione incrementale (nessun I/O)
+- `src/session-file.ts` — snapshot dei metadati del file, lettura JSONL incrementale, backup, scrittura atomica, verifica incrementale; mai leggere o concatenare l'intero file di sessione in una stringa
 - `tests/` — test unitari, incluso un riferimento a `buildContextEntries` di pi
   per dimostrare che il contesto ricostruito non cambia
 - `docs/plans/0001-purge-comando-sessione.md` — decisioni di progetto

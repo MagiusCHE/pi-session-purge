@@ -9,16 +9,24 @@ import {
   copyFileSync,
   fsyncSync,
   openSync,
-  readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
+import {
+  renderPurgeLines,
+  selectPurge,
+  summarizePurge,
+  type PurgePlanResult,
+  type PurgeSelection,
+  type PurgeSummary,
+} from "./purge.ts";
 
 export interface SessionFileSnapshot {
   path: string;
-  text: string;
   /** Size in bytes, used for the anti-concurrency check and the savings report. */
   size: number;
   mtimeMs: number;
@@ -46,11 +54,63 @@ export function readSessionFile(path: string): SessionFileSnapshot {
   const stats = statSync(path);
   return {
     path,
-    text: readFileSync(path, "utf8"),
     size: stats.size,
     mtimeMs: stats.mtimeMs,
     mode: stats.mode & 0o777,
   };
+}
+
+/** Read a JSONL file one line at a time, keeping UTF-8 intact across chunks. */
+export function* readSessionLines(
+  path: string,
+  chunkSize = 1024 * 1024,
+): Generator<string> {
+  const fd = openSync(path, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const decoder = new StringDecoder("utf8");
+    let pending = "";
+    while (true) {
+      const size = readSync(fd, buffer, 0, buffer.length, null);
+      if (size === 0) break;
+      const text = decoder.write(buffer.subarray(0, size));
+      let start = 0;
+      let end = text.indexOf("\n");
+      while (end !== -1) {
+        yield pending + text.slice(start, end);
+        pending = "";
+        start = end + 1;
+        end = text.indexOf("\n", start);
+      }
+      pending += text.slice(start);
+    }
+    pending += decoder.end();
+    if (pending !== "") yield pending;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export interface SessionFilePlan extends PurgeSummary {
+  selection: PurgeSelection;
+}
+
+/** Index the file, then measure the kept content without materializing it. */
+export function planSessionFile(
+  snapshot: SessionFileSnapshot,
+  leafId: string | null,
+): PurgePlanResult<SessionFilePlan> {
+  const result = selectPurge(readSessionLines(snapshot.path), leafId);
+  assertUnchanged(snapshot);
+  if (!result.ok) return result;
+  const selection = result.plan;
+  const summary = summarizePurge(
+    selection,
+    renderPurgeLines(selection, readSessionLines(snapshot.path)),
+    snapshot.size,
+  );
+  assertUnchanged(snapshot);
+  return { ok: true, plan: { ...summary, selection } };
 }
 
 /** Refuse to continue when the file changed after the snapshot (concurrent append). */
@@ -82,21 +142,26 @@ export function removeBackup(backup: string): void {
 /** Write the purged content through a temp file, then rename it over the original. */
 export function writeSessionFileAtomically(
   path: string,
-  content: string,
+  lines: Iterable<string>,
   mode: number,
+  beforeReplace: () => void = () => {},
 ): void {
   const temp = `${path}${TMP_SUFFIX}`;
   rmSync(temp, { force: true });
   try {
     const fd = openSync(temp, "wx", mode);
     try {
-      writeFileSync(fd, content);
+      for (const line of lines) {
+        writeFileSync(fd, line);
+        writeFileSync(fd, "\n");
+      }
+      chmodSync(temp, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
+    beforeReplace();
     renameSync(temp, path);
-    chmodSync(path, mode);
   } catch (error) {
     rmSync(temp, { force: true });
     throw error;
@@ -109,20 +174,17 @@ export function writeSessionFileAtomically(
  * are not entries (corrupt lines pi skips) are tolerated and left untouched.
  */
 export function verifyPurgedFile(path: string, expected: PurgeVerification): void {
-  const lines = readFileSync(path, "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "");
-  if (lines[0] !== expected.headerRaw) {
-    throw new Error("the purged file does not keep the original session header");
-  }
-  if (lines.length !== expected.lineCount) {
-    throw new Error(
-      `the purged file has ${lines.length} lines instead of the expected ${expected.lineCount}`,
-    );
-  }
-
+  let lineCount = 0;
   const entries: { id: string; parentId: string | null }[] = [];
-  for (const line of lines.slice(1)) {
+  for (const line of readSessionLines(path)) {
+    if (line.trim() === "") continue;
+    lineCount += 1;
+    if (lineCount === 1) {
+      if (line !== expected.headerRaw) {
+        throw new Error("the purged file does not keep the original session header");
+      }
+      continue;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -136,6 +198,15 @@ export function verifyPurgedFile(path: string, expected: PurgeVerification): voi
       id: record.id,
       parentId: typeof record.parentId === "string" ? record.parentId : null,
     });
+  }
+
+  if (lineCount === 0) {
+    throw new Error("the purged file does not keep the original session header");
+  }
+  if (lineCount !== expected.lineCount) {
+    throw new Error(
+      `the purged file has ${lineCount} lines instead of the expected ${expected.lineCount}`,
+    );
   }
 
   const ids = new Set(entries.map((entry) => entry.id));

@@ -16,29 +16,35 @@ export interface SessionEntry extends JsonRecord {
   parentId: string | null;
 }
 
-export interface ParsedLine {
+interface IndexedLine {
   /** 0-based position in the file. */
   lineIndex: number;
+  /** UTF-8 size of the normalized line, including its newline. */
+  bytes: number;
+}
+
+export interface ParsedLine extends IndexedLine {
   /** The line, verbatim, without its trailing carriage return. */
   raw: string;
 }
 
-export interface SessionRecord extends ParsedLine {
-  /** Parsed entry, normalized so `parentId` is always present. */
+type IndexedRecord<L extends IndexedLine = IndexedLine> = L & {
   entry: SessionEntry;
-}
+};
 
-export interface ParsedSession {
+export type SessionRecord = IndexedRecord<ParsedLine>;
+
+export interface ParsedSession<L extends IndexedLine = ParsedLine> {
   /** Verbatim header line (`{"type":"session",...}`), or null when absent. */
   headerRaw: string | null;
   /** Non-header entries in file order. */
-  records: SessionRecord[];
+  records: IndexedRecord<L>[];
   /**
    * Non-empty lines that are not usable entries: corrupt or truncated lines,
    * objects without an id and extra header lines. pi skips them when loading a
    * session, so they carry no recoverable context.
    */
-  junk: ParsedLine[];
+  junk: L[];
 }
 
 export type PurgeRefusal =
@@ -48,11 +54,9 @@ export type PurgeRefusal =
   | "no-compaction-on-branch"
   | "nothing-to-remove";
 
-export interface PurgePlan {
+export interface PurgeSummary {
   /** Verbatim header line, kept as the first line of the purged file. */
   headerRaw: string;
-  /** Purged file lines (header first), without trailing newline. */
-  lines: string[];
   /** Id of the compaction entry the purge starts from. */
   compactionId: string;
   /** `firstKeptEntryId`, when it must stay resolvable after the purge. */
@@ -74,8 +78,22 @@ export interface PurgePlan {
   warnings: string[];
 }
 
-export type PurgePlanResult =
-  { ok: true; plan: PurgePlan } | { ok: false; reason: PurgeRefusal };
+export interface PurgePlan extends PurgeSummary {
+  lines: string[];
+}
+
+interface PlannedLine extends IndexedLine {
+  /** Set only when the original entry needs to be rechained. */
+  parentId?: string | null;
+}
+
+export interface PurgeSelection extends Omit<PurgeSummary, "keptBytes" | "removedBytes"> {
+  /** Kept lines in source order, excluding the header. No message payloads. */
+  output: PlannedLine[];
+}
+
+export type PurgePlanResult<T = PurgePlan> =
+  { ok: true; plan: T } | { ok: false; reason: PurgeRefusal };
 
 const COMPACTION_TYPE = "compaction";
 
@@ -103,47 +121,65 @@ const isEntry = (value: unknown): value is SessionEntry => {
   );
 };
 
-/** Parse a session JSONL file into its header line, entries and junk lines. */
-export function parseSessionJsonl(text: string): ParsedSession {
-  let headerRaw: string | null = null;
-  const records: SessionRecord[] = [];
-  const junk: ParsedLine[] = [];
+const normalizeLine = (line: string): string =>
+  line.endsWith("\r") ? line.slice(0, -1) : line;
 
-  text.split("\n").forEach((line, lineIndex) => {
-    const raw = line.endsWith("\r") ? line.slice(0, -1) : line;
-    if (raw.trim() === "") return;
+const byteLength = (value: string): number => Buffer.byteLength(value, "utf8");
+
+/** Scan lines, optionally retaining only the metadata needed for planning. */
+function parseSessionLines<L extends IndexedLine>(
+  lines: Iterable<string>,
+  projectLine: (line: ParsedLine) => L,
+  projectEntry: (entry: SessionEntry) => SessionEntry,
+): ParsedSession<L> {
+  let headerRaw: string | null = null;
+  const records: IndexedRecord<L>[] = [];
+  const junk: L[] = [];
+  let lineIndex = -1;
+
+  for (const line of lines) {
+    lineIndex += 1;
+    const raw = normalizeLine(line);
+    if (raw.trim() === "") continue;
+    const location = projectLine({ lineIndex, raw, bytes: byteLength(raw) + 1 });
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
     } catch {
-      junk.push({ lineIndex, raw });
-      return;
+      junk.push(location);
+      continue;
     }
 
     const record = asRecord(parsed);
     if (record?.type === "session") {
       // The first header wins; a second one is not a usable entry.
       if (headerRaw === null) headerRaw = raw;
-      else junk.push({ lineIndex, raw });
-      return;
+      else junk.push(location);
+      continue;
     }
 
     if (!isEntry(parsed)) {
-      junk.push({ lineIndex, raw });
-      return;
+      junk.push(location);
+      continue;
     }
     records.push({
-      lineIndex,
-      raw,
-      entry: { ...parsed, parentId: parsed.parentId ?? null },
+      ...location,
+      entry: projectEntry({ ...parsed, parentId: parsed.parentId ?? null }),
     });
-  });
+  }
 
   return { headerRaw, records, junk };
 }
 
-const byteLength = (value: string): number => new TextEncoder().encode(value).length;
+/** Parse a session JSONL string for in-memory callers. */
+export function parseSessionJsonl(text: string): ParsedSession {
+  return parseSessionLines(
+    text.split("\n"),
+    (line) => line,
+    (entry) => entry,
+  );
+}
 
 /** Entry id used as the carry-over key for pre-compaction state. */
 const stateKey = (entry: SessionEntry): string | null => {
@@ -161,17 +197,17 @@ const stringField = (entry: SessionEntry, field: string): string | null =>
  * Walk from the leaf to the root through `parentId`, mirroring pi's
  * `buildSessionPath`. Returns entries in file order (root first).
  */
-export function activePath(
-  records: readonly SessionRecord[],
+export function activePath<T extends IndexedRecord>(
+  records: readonly T[],
   leafId: string,
-): SessionRecord[] {
+): T[] {
   const byId = new Map(records.map((record) => [record.entry.id, record]));
   const leaf = byId.get(leafId) ?? records[records.length - 1];
   if (!leaf) return [];
 
-  const path: SessionRecord[] = [];
+  const path: T[] = [];
   const seen = new Set<string>();
-  let current: SessionRecord | undefined = leaf;
+  let current: T | undefined = leaf;
   while (current && !seen.has(current.entry.id)) {
     seen.add(current.entry.id);
     path.push(current);
@@ -185,8 +221,22 @@ export function activePath(
  * Plan the purged session file. `leafId` is the session's current position
  * (`ctx.sessionManager.getLeafId()`); a null leaf means "no active position".
  */
-export function planPurge(text: string, leafId: string | null): PurgePlanResult {
-  const parsed = parseSessionJsonl(text);
+export function selectPurge(
+  lines: Iterable<string>,
+  leafId: string | null,
+): PurgePlanResult<PurgeSelection> {
+  const parsed = parseSessionLines(
+    lines,
+    ({ lineIndex, bytes }) => ({ lineIndex, bytes }),
+    ({ type, id, parentId, customType, firstKeptEntryId }) => ({
+      type,
+      id,
+      parentId,
+      customType: typeof customType === "string" ? customType : undefined,
+      firstKeptEntryId:
+        typeof firstKeptEntryId === "string" ? firstKeptEntryId : undefined,
+    }),
+  );
   if (parsed.headerRaw === null) return { ok: false, reason: "not-a-session" };
   if (leafId === null || parsed.records.length === 0) {
     return { ok: false, reason: "no-active-path" };
@@ -209,10 +259,10 @@ export function planPurge(text: string, leafId: string | null): PurgePlanResult 
     return { ok: false, reason: compacted ? "no-compaction-on-branch" : "no-compaction" };
   }
 
-  const compactionRecord = path[compactionIndex] as SessionRecord;
+  const compactionRecord = path[compactionIndex] as IndexedRecord;
   const beforeCompaction = path.slice(0, compactionIndex);
   const warnings: string[] = [];
-  const kept = new Map<string, SessionRecord>();
+  const kept = new Map<string, IndexedRecord>();
 
   // 1) Everything appended after the compaction stays, abandoned branches included.
   for (const record of parsed.records) {
@@ -225,7 +275,7 @@ export function planPurge(text: string, leafId: string | null): PurgePlanResult 
   //    keeping the range stays correct for every version and never widens or
   //    narrows the rebuilt context.
   const requiredIds = [compactionRecord.entry.id];
-  const retainedRange: SessionRecord[] = [];
+  const retainedRange: IndexedRecord[] = [];
   const firstKeptEntryId = stringField(compactionRecord.entry, "firstKeptEntryId");
   const retainedStart =
     firstKeptEntryId === null
@@ -235,16 +285,18 @@ export function planPurge(text: string, leafId: string | null): PurgePlanResult 
     warnings.push("missing-kept-range");
   } else {
     requiredIds.push(firstKeptEntryId as string);
-    retainedRange.push(...beforeCompaction.slice(retainedStart));
-    for (const record of retainedRange) kept.set(record.entry.id, record);
+    for (const record of beforeCompaction.slice(retainedStart)) {
+      retainedRange.push(record);
+      kept.set(record.entry.id, record);
+    }
   }
 
   // 3) State entries: the last one per key, so model, thinking level, session
   //    name and extension state survive the purge.
-  const carried: SessionRecord[] = [];
+  const carried: IndexedRecord[] = [];
   const seenState = new Set<string>();
   for (let index = beforeCompaction.length - 1; index >= 0; index -= 1) {
-    const record = beforeCompaction[index] as SessionRecord;
+    const record = beforeCompaction[index] as IndexedRecord;
     const key = stateKey(record.entry);
     if (key === null || seenState.has(key) || kept.has(record.entry.id)) continue;
     seenState.add(key);
@@ -278,7 +330,7 @@ export function planPurge(text: string, leafId: string | null): PurgePlanResult 
     [...carried, ...retainedRange, compactionRecord].map((record) => record.entry.id),
   );
   const keptIds = new Set(keptRecords.map((record) => record.entry.id));
-  const output: ParsedLine[] = [];
+  const output: PlannedLine[] = [];
   let previousSpineId: string | null = null;
   for (const record of keptRecords) {
     const { entry } = record;
@@ -292,25 +344,19 @@ export function planPurge(text: string, leafId: string | null): PurgePlanResult 
     }
     output.push({
       lineIndex: record.lineIndex,
-      raw:
-        parentId === entry.parentId ? record.raw : JSON.stringify({ ...entry, parentId }),
+      bytes: record.bytes,
+      ...(parentId === entry.parentId ? {} : { parentId }),
     });
   }
-  output.push(...junkKept);
+  for (const line of junkKept) output.push(line);
   output.sort((left, right) => left.lineIndex - right.lineIndex);
-  const lines = [parsed.headerRaw, ...output.map((line) => line.raw)];
-
   const totalBytes =
-    byteLength(parsed.headerRaw) +
-    1 +
-    sumBytes(parsed.records) +
-    parsed.junk.reduce((total, line) => total + byteLength(line.raw) + 1, 0);
-  const keptBytes = lines.reduce((total, line) => total + byteLength(line) + 1, 0);
+    byteLength(parsed.headerRaw) + 1 + sumBytes(parsed.records) + sumBytes(parsed.junk);
   return {
     ok: true,
     plan: {
       headerRaw: parsed.headerRaw,
-      lines,
+      output,
       compactionId: compactionRecord.entry.id,
       requiredIds,
       keptIds: keptRecords.map((record) => record.entry.id),
@@ -319,16 +365,64 @@ export function planPurge(text: string, leafId: string | null): PurgePlanResult 
       junkRemoved,
       junkKept: junkKept.length,
       totalBytes,
-      keptBytes,
-      removedBytes: Math.max(0, totalBytes - keptBytes),
       carriedIds: carried.map((record) => record.entry.id),
       warnings,
     },
   };
 }
 
-const sumBytes = (records: readonly SessionRecord[]): number =>
-  records.reduce((total, record) => total + byteLength(record.raw) + 1, 0);
+const sumBytes = (lines: readonly IndexedLine[]): number =>
+  lines.reduce((total, line) => total + line.bytes, 0);
+
+/** Replay the selection against the original lines, retaining one payload at a time. */
+export function* renderPurgeLines(
+  selection: PurgeSelection,
+  lines: Iterable<string>,
+): Generator<string> {
+  yield selection.headerRaw;
+  let lineIndex = -1;
+  let next = 0;
+  for (const line of lines) {
+    lineIndex += 1;
+    const planned = selection.output[next];
+    if (!planned) break;
+    if (planned.lineIndex !== lineIndex) continue;
+    const raw = normalizeLine(line);
+    yield planned.parentId === undefined
+      ? raw
+      : JSON.stringify({ ...JSON.parse(raw), parentId: planned.parentId });
+    next += 1;
+    if (next === selection.output.length) break;
+  }
+  if (next !== selection.output.length)
+    throw new Error("the session file is missing planned lines");
+}
+
+/** Calculate the exact output size without concatenating the output. */
+export function summarizePurge(
+  selection: PurgeSelection,
+  lines: Iterable<string>,
+  totalBytes = selection.totalBytes,
+): PurgeSummary {
+  let keptBytes = 0;
+  for (const line of lines) keptBytes += byteLength(line) + 1;
+  const { output, ...summary } = selection;
+  return {
+    ...summary,
+    totalBytes,
+    keptBytes,
+    removedBytes: Math.max(0, totalBytes - keptBytes),
+  };
+}
+
+/** In-memory convenience wrapper, sharing the file planner and serializer. */
+export function planPurge(text: string, leafId: string | null): PurgePlanResult {
+  const source = text.split("\n");
+  const selected = selectPurge(source, leafId);
+  if (!selected.ok) return selected;
+  const lines = [...renderPurgeLines(selected.plan, source)];
+  return { ok: true, plan: { ...summarizePurge(selected.plan, lines), lines } };
+}
 
 /** Render the purged lines as file content (trailing newline included). */
 export const renderSessionFile = (lines: readonly string[]): string =>

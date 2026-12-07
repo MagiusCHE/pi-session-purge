@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { planPurge, renderPurgeLines } from "../src/purge.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,7 +15,9 @@ import {
   assertUnchanged,
   backupPathFor,
   createBackup,
+  planSessionFile,
   readSessionFile,
+  readSessionLines,
   removeBackup,
   restoreBackup,
   verifyPurgedFile,
@@ -49,10 +59,11 @@ const validExpectation = {
   lineCount: 3,
 };
 
-test("readSessionFile snapshots text, size, mode and mtime", () => {
+test("readSessionFile snapshots size, mode and mtime without loading content", () => {
   withSessionFile(validContent, (path) => {
     const snapshot = readSessionFile(path);
-    assert.equal(snapshot.text, validContent);
+    assert.equal(snapshot.path, path);
+    assert.equal("text" in snapshot, false);
     assert.equal(snapshot.size, Buffer.byteLength(validContent, "utf8"));
     assert.equal(snapshot.mode, 0o600);
     assert.equal(snapshot.mtimeMs, statSync(path).mtimeMs);
@@ -78,9 +89,139 @@ test("backup, restore and remove", () => {
 
 test("writes atomically and preserves the file mode", () => {
   withSessionFile(validContent, (path) => {
-    writeSessionFileAtomically(path, `${HEADER}\n${entry("e1", null)}\n`, 0o600);
+    writeSessionFileAtomically(path, [HEADER, entry("e1", null)], 0o600);
     assert.equal(readFileSync(path, "utf8"), `${HEADER}\n${entry("e1", null)}\n`);
     assert.equal(statSync(path).mode & 0o777, 0o600);
+    assert.throws(() => statSync(`${path}.purge-tmp`));
+  });
+});
+
+test("readSessionLines handles split UTF-8, CRLF, blank lines and no final newline", () => {
+  const content = "é😀漢\r\n\n" + "a".repeat(100) + "\nlast";
+  withSessionFile(content, (path) => {
+    for (const size of [1, 2, 3, 7, 64, 1024]) {
+      assert.deepEqual([...readSessionLines(path, size)], content.split("\n"));
+    }
+  });
+});
+
+test("file planner and streamed rewrite match the in-memory plan", () => {
+  const content = [
+    HEADER,
+    entry("old", null),
+    "corrupt before",
+    JSON.stringify({
+      type: "custom",
+      id: "state",
+      parentId: "old",
+      customType: "test",
+      data: { unicode: "é😀漢" },
+    }),
+    entry("tail", "state"),
+    JSON.stringify({
+      type: "compaction",
+      id: "cmp",
+      parentId: "tail",
+      firstKeptEntryId: "tail",
+      summary: "summary",
+    }),
+    "corrupt after",
+    "",
+    entry("leaf", "cmp"),
+  ].join("\r\n");
+  withSessionFile(content, (path) => {
+    const expected = planPurge(content, "leaf");
+    const snapshot = readSessionFile(path);
+    const result = planSessionFile(snapshot, "leaf");
+    assert.ok(expected.ok && result.ok);
+    const { selection, ...summary } = result.plan;
+    const { lines, ...expectedSummary } = expected.plan;
+    assert.deepEqual(summary, {
+      ...expectedSummary,
+      totalBytes: snapshot.size,
+      removedBytes: snapshot.size - expectedSummary.keptBytes,
+    });
+    const backup = createBackup(path);
+    writeSessionFileAtomically(
+      path,
+      renderPurgeLines(selection, readSessionLines(backup, 3)),
+      snapshot.mode,
+    );
+    assert.equal(readFileSync(path, "utf8"), lines.join("\n") + "\n");
+    assert.equal(statSync(path).size, summary.keptBytes);
+    verifyPurgedFile(path, { ...summary, lineCount: lines.length });
+    removeBackup(backup);
+  });
+});
+
+test("large retained payloads are planned, written and verified without a whole-file string", () => {
+  // Enable the full regression past V8's 512 MiB string limit on demand.
+  const count = process.env.PI_PURGE_LARGE_TEST === "1" ? 260 : 4;
+  const payload = "x".repeat(2 * 1024 * 1024);
+  const message = (id: string, parentId: string | null) =>
+    JSON.stringify({ type: "message", id, parentId, message: { content: payload } });
+  const checkpoint = JSON.stringify({
+    type: "compaction",
+    id: "cmp",
+    parentId: "tail",
+    firstKeptEntryId: "tail",
+  });
+  withSessionFile(
+    `${HEADER}\n${message("old", null)}\n${message("tail", "old")}\n${checkpoint}\n`,
+    (path) => {
+      let parent = "cmp";
+      for (let i = 0; i < count; i += 1) {
+        const id = `m${i}`;
+        appendFileSync(path, message(id, parent) + "\n");
+        parent = id;
+      }
+      const snapshot = readSessionFile(path);
+      const result = planSessionFile(snapshot, parent);
+      assert.ok(result.ok);
+      const { selection, ...summary } = result.plan;
+      assert.equal(summary.removedRecords, 1);
+      assert.equal(summary.keptRecords, count + 2);
+      if (process.env.PI_PURGE_LARGE_TEST === "1") {
+        assert.ok(summary.keptBytes > 512 * 1024 * 1024);
+      }
+      writeSessionFileAtomically(
+        path,
+        renderPurgeLines(selection, readSessionLines(path)),
+        snapshot.mode,
+        () => assertUnchanged(snapshot),
+      );
+      assert.equal(statSync(path).size, summary.keptBytes);
+      verifyPurgedFile(path, { ...summary, lineCount: count + 3 });
+      let index = 0;
+      for (const line of readSessionLines(path)) {
+        if (index === 0) assert.equal(line, HEADER);
+        else if (index === 1) assert.equal(line, message("tail", null));
+        else if (index === 2) assert.equal(line, checkpoint);
+        else
+          assert.equal(
+            line,
+            message(`m${index - 3}`, index === 3 ? "cmp" : `m${index - 4}`),
+          );
+        index += 1;
+      }
+      assert.equal(index, count + 3);
+    },
+  );
+});
+
+test("a concurrent append before replacement is not overwritten", () => {
+  withSessionFile(validContent, (path) => {
+    const snapshot = readSessionFile(path);
+    const extra = entry("e3", "e2") + "\n";
+    assert.throws(
+      () =>
+        writeSessionFileAtomically(path, [HEADER], snapshot.mode, () => {
+          appendFileSync(path, extra);
+          assertUnchanged(snapshot);
+        }),
+      /changed while \/purge was running/,
+    );
+    assert.equal(readFileSync(path, "utf8"), validContent + extra);
     assert.throws(() => statSync(`${path}.purge-tmp`));
   });
 });

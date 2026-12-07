@@ -12,16 +12,17 @@ import { statSync } from "node:fs";
 import { basename } from "node:path";
 import {
   formatBytes,
-  planPurge,
-  renderSessionFile,
+  renderPurgeLines,
   savingsPercent,
-  type PurgePlan,
+  type PurgeSummary,
   type PurgeRefusal,
 } from "./src/purge.ts";
 import {
   assertUnchanged,
   createBackup,
+  planSessionFile,
   readSessionFile,
+  readSessionLines,
   removeBackup,
   restoreBackup,
   verifyPurgedFile,
@@ -75,7 +76,7 @@ const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 /** Report unreadable lines, when the session file has any. */
-const unreadableLines = (plan: PurgePlan): string | null => {
+const unreadableLines = (plan: PurgeSummary): string | null => {
   const total = plan.junkRemoved + plan.junkKept;
   if (total === 0) return null;
   const parts: string[] = [];
@@ -85,7 +86,7 @@ const unreadableLines = (plan: PurgePlan): string | null => {
 };
 
 /** Text of the confirmation dialog, including every consequence of the purge. */
-export function confirmationMessage(sessionFile: string, plan: PurgePlan): string {
+export function confirmationMessage(sessionFile: string, plan: PurgeSummary): string {
   const percent = savingsPercent(plan.totalBytes, plan.keptBytes);
   const unreadable = unreadableLines(plan);
   return [
@@ -103,7 +104,7 @@ export function confirmationMessage(sessionFile: string, plan: PurgePlan): strin
     "kept, together with everything appended after it.",
     "",
     "A backup is written next to the session file and removed only once the rewrite",
-    "is verified; any failure restores it.",
+    "is verified. A verification failure restores it; an earlier failure leaves the original untouched.",
     "",
     "Close every other pi session that has this session open before continuing, and",
     "restart pi afterwards: the file is rewritten while pi has it loaded.",
@@ -115,17 +116,18 @@ async function purgeSessionFile(
   ctx: PurgeCommandContext,
 ): Promise<void> {
   let snapshot;
+  let result;
   try {
     snapshot = readSessionFile(sessionFile);
+    result = planSessionFile(snapshot, ctx.sessionManager.getLeafId());
   } catch (error) {
     ctx.ui.notify(
-      `/purge could not read the session file: ${errorMessage(error)}`,
+      `/purge could not plan the session rewrite: ${errorMessage(error)}`,
       "error",
     );
     return;
   }
 
-  const result = planPurge(snapshot.text, ctx.sessionManager.getLeafId());
   if (!result.ok) {
     ctx.ui.notify(
       REFUSAL_MESSAGES[result.reason],
@@ -146,25 +148,41 @@ async function purgeSessionFile(
 
   let backup: string;
   try {
+    assertUnchanged(snapshot);
     backup = createBackup(sessionFile);
   } catch (error) {
     ctx.ui.notify(
-      `/purge could not create the backup file, so nothing was modified: ${errorMessage(error)}`,
+      `/purge could not prepare the backup file, so nothing was modified: ${errorMessage(error)}`,
       "error",
     );
     return;
   }
 
+  let replaced = false;
   try {
     assertUnchanged(snapshot);
-    writeSessionFileAtomically(sessionFile, renderSessionFile(plan.lines), snapshot.mode);
+    writeSessionFileAtomically(
+      sessionFile,
+      renderPurgeLines(plan.selection, readSessionLines(backup)),
+      snapshot.mode,
+      () => assertUnchanged(snapshot),
+    );
+    replaced = true;
     verifyPurgedFile(sessionFile, {
       headerRaw: plan.headerRaw,
       keptIds: plan.keptIds,
       requiredIds: plan.requiredIds,
-      lineCount: plan.lines.length,
+      lineCount: plan.selection.output.length + 1,
     });
   } catch (error) {
+    if (!replaced) {
+      removeBackup(backup);
+      ctx.ui.notify(
+        `/purge failed before replacing the session file: ${errorMessage(error)}`,
+        "error",
+      );
+      return;
+    }
     let restored = true;
     try {
       restoreBackup(backup, sessionFile);

@@ -4,6 +4,11 @@ Release notes are maintained in English. When a release is prepared, the `Unrele
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-07
+
+- Fixed `/purge` failing on sessions larger than Node.js's roughly 512 MiB string limit. Planning indexes only entry metadata, while reading, rewriting and verification process the file line by line.
+- Check for concurrent changes before the backup and immediately before replacement; failures before replacement no longer restore an older copy over the original session.
+
 ## [1.1.0] - 2026-09-19
 
 - Fixed the install guard: the declared `preinstall` script pointed at a development file that the published package does not ship, so any installer running install scripts aborted with `MODULE_NOT_FOUND`. The guard now runs only inside the repository and is a no-op for installed packages, while still blocking npm in the project.

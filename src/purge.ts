@@ -3,8 +3,9 @@
 // /purge rewrites a session JSONL file so that everything appended before the
 // last compaction disappears, while the context pi rebuilds from that file stays
 // the same. Only the header, the pre-compaction entries pi needs to reconstruct
-// the retained tail, the small state entries (model, thinking level, session
-// name, extension state) and everything appended after the compaction survive.
+// the retained tail, the state entries (model, thinking level, session name,
+// extension state, system prompt/tool deltas) and everything appended after
+// the compaction survive.
 //
 // This module performs no I/O, so the whole planning step stays unit-testable.
 
@@ -190,6 +191,9 @@ const stateKey = (entry: SessionEntry): string | null => {
   return null;
 };
 
+const isSystemMessage = (entry: SessionEntry): boolean =>
+  entry.type === "message" && asRecord(entry.message)?.role === "system";
+
 const stringField = (entry: SessionEntry, field: string): string | null =>
   typeof entry[field] === "string" ? (entry[field] as string) : null;
 
@@ -228,13 +232,17 @@ export function selectPurge(
   const parsed = parseSessionLines(
     lines,
     ({ lineIndex, bytes }) => ({ lineIndex, bytes }),
-    ({ type, id, parentId, customType, firstKeptEntryId }) => ({
+    ({ type, id, parentId, customType, firstKeptEntryId, message }) => ({
       type,
       id,
       parentId,
       customType: typeof customType === "string" ? customType : undefined,
       firstKeptEntryId:
         typeof firstKeptEntryId === "string" ? firstKeptEntryId : undefined,
+      // Keep only the role in the index, never the prompt or tool payloads.
+      ...(type === "message" && asRecord(message)?.role === "system"
+        ? { message: { role: "system" } }
+        : {}),
     }),
   );
   if (parsed.headerRaw === null) return { ok: false, reason: "not-a-session" };
@@ -282,7 +290,9 @@ export function selectPurge(
       ? -1
       : beforeCompaction.findIndex((record) => record.entry.id === firstKeptEntryId);
   if (retainedStart < 0) {
-    warnings.push("missing-kept-range");
+    // Pi uses the compaction's own id for retain-none checkpoints.
+    if (firstKeptEntryId !== compactionRecord.entry.id)
+      warnings.push("missing-kept-range");
   } else {
     requiredIds.push(firstKeptEntryId as string);
     for (const record of beforeCompaction.slice(retainedStart)) {
@@ -291,14 +301,21 @@ export function selectPurge(
     }
   }
 
-  // 3) State entries: the last one per key, so model, thinking level, session
-  //    name and extension state survive the purge.
+  // 3) State entries: all system messages, plus the last entry per ordinary
+  //    state key. Pi restores tools from the raw system messages on the branch,
+  //    not from compaction.systemMessage. Both additions and removals (and even
+  //    an empty recorded loadout) must survive, in their original order.
   const carried: IndexedRecord[] = [];
   const seenState = new Set<string>();
   for (let index = beforeCompaction.length - 1; index >= 0; index -= 1) {
     const record = beforeCompaction[index] as IndexedRecord;
+    if (kept.has(record.entry.id)) continue;
+    if (isSystemMessage(record.entry)) {
+      carried.push(record);
+      continue;
+    }
     const key = stateKey(record.entry);
-    if (key === null || seenState.has(key) || kept.has(record.entry.id)) continue;
+    if (key === null || seenState.has(key)) continue;
     seenState.add(key);
     carried.push(record);
   }

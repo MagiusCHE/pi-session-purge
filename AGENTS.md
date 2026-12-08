@@ -3,10 +3,12 @@
 ## Cos'è
 
 `pi-session-purge` — estensione pi con **un solo comando**: `/purge` riscrive il
-file JSONL della sessione corrente eliminando tutto ciò che è stato accodato
-prima dell'ultima compaction, mantenendo header, checkpoint della compaction, la
-coda mantenuta e tutto ciò che segue. Nessun effetto sulle sessioni mai
-compattate.
+file JSONL della sessione corrente eliminando lo storico conversazionale obsoleto
+prima dell'ultima compaction, mantenendo header, checkpoint, coda mantenuta,
+stato e tutto ciò che segue. Nessun effetto sulle sessioni mai compattate.
+Conservare tutti i messaggi `system` del ramo attivo: Pi 1.8 ripristina i tool
+riproducendo le dichiarazioni e rimozioni sui messaggi originali, non il solo
+`compaction.systemMessage`.
 
 ## Stack
 
@@ -43,8 +45,7 @@ compattate.
   transazione, notifiche
 - `src/purge.ts` — pianificazione pura su metadati delle righe e serializzazione incrementale (nessun I/O)
 - `src/session-file.ts` — snapshot dei metadati del file, lettura JSONL incrementale, backup, scrittura atomica, verifica incrementale; mai leggere o concatenare l'intero file di sessione in una stringa
-- `tests/` — test unitari, incluso un riferimento a `buildContextEntries` di pi
-  per dimostrare che il contesto ricostruito non cambia
+- `tests/` — test unitari, riferimenti a `buildContextEntries` e al ripristino tool di Pi per verificare equivalenza di contesto e loadout
 - `docs/plans/0001-purge-comando-sessione.md` — decisioni di progetto
 - `tools/` — `release.mjs`, `npm-publish.mjs`, `changelog.mjs`,
   `check-package-manager.mjs`

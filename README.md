@@ -1,14 +1,15 @@
 # @magiusche/pi-session-purge
 
 A one-command extension for [pi](https://pi.dev), the coding agent: `/purge`
-rewrites the current session file on disk, deleting everything that was appended
-before the last compaction.
+rewrites the current session file on disk, removing obsolete conversation
+history before the last compaction while preserving the retained context and
+session state.
 
 pi stores every session in an append-only JSONL file. Compaction adds a summary
 entry, but the physical history before it is never removed, so long sessions
 leave files of tens or hundreds of megabytes even though the model only receives
 the summary plus the retained tail. `/purge` closes that gap: it restructures the
-file so that it starts at the last compaction, without changing the context pi
+file around the last compaction, without changing the context or tool loadout pi
 rebuilds from it. Planning, rewriting and verification process JSONL one line
 at a time, so even files larger than Node.js's roughly 512 MiB string limit
 can be purged without holding their entire history in memory.
@@ -40,18 +41,25 @@ and what is kept.
 
 ## What survives the purge
 
-| Kept                                                                                                                                                                      | Removed                                                         |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- |
-| The original session header, byte for byte                                                                                                                                | Messages, tool results and reasoning before the last compaction |
-| The `compaction` entry verbatim (summary, details, usage, `retainedTail`)                                                                                                 | Abandoned branches created before the compaction                |
-| The retained tail that pi rebuilds from `firstKeptEntryId`                                                                                                                | Labels pointing at removed entries                              |
-| Everything appended after the compaction, branches included                                                                                                               |                                                                 |
-| The last `thinking_level_change`, `model_change`, `session_info` and the last `custom` entry per type, so model, thinking level, session name and extension state survive |                                                                 |
+| Kept                                                                                                                                                                      | Removed                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| The original session header, byte for byte                                                                                                                                | Obsolete conversation messages, tool results and reasoning before the last compaction |
+| The `compaction` entry (summary, details, usage, `systemMessage`, `retainedTail`)                                                                                         | Abandoned branches created before the compaction                                      |
+| The retained tail that pi rebuilds from `firstKeptEntryId`                                                                                                                | Labels pointing at removed entries                                                    |
+| Everything appended after the compaction, branches included                                                                                                               |                                                                                       |
+| All system messages on the active branch, including the initial tool declarations and every prompt/tool change                                                            |                                                                                       |
+| The last `thinking_level_change`, `model_change`, `session_info` and the last `custom` entry per type, so model, thinking level, session name and extension state survive |                                                                                       |
 
 The result is a consistent session: the header stays first, the entry point of
 the compaction stays reachable from the leaf, and no entry points at a removed
 parent (an entry whose parent was dropped simply becomes a root, which pi already
 supports).
+
+Recent pi versions restore the active tools by replaying the raw system
+messages on the branch, even when a compaction already contains a system
+checkpoint. Keeping all these messages, including tool removals, preserves
+both enabled and intentionally disabled tools without bringing the old
+conversation back into the model's context.
 
 ### Unreadable lines
 
@@ -105,8 +113,9 @@ pnpm release -- --publish         # publish the committed release, then tag it
   dialog, the transaction and the notifications.
 - `src/purge.ts` — pure planning and serialization of the purged session.
 - `src/session-file.ts` — snapshot, backup, atomic write, verification.
-- `tests/` — unit tests, including a reference implementation of pi's
-  `buildContextEntries` used to prove that the rebuilt context does not change.
+- `tests/` — unit tests, including reference implementations of pi's
+  `buildContextEntries` and raw transcript tool restoration to check that the
+  rebuilt context and tool loadout do not change.
 - `docs/plans/0001-purge-comando-sessione.md` — design notes and decisions.
 
 ## License

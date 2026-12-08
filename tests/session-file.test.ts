@@ -108,7 +108,19 @@ test("readSessionLines handles split UTF-8, CRLF, blank lines and no final newli
 test("file planner and streamed rewrite match the in-memory plan", () => {
   const content = [
     HEADER,
-    entry("old", null),
+    JSON.stringify({
+      type: "message",
+      id: "system",
+      parentId: null,
+      message: {
+        role: "system",
+        sections: { tools: "tools" },
+        toolsAdded: [
+          { name: "read", description: "Read files", parameters: { type: "object" } },
+        ],
+      },
+    }),
+    entry("old", "system"),
     "corrupt before",
     JSON.stringify({
       type: "custom",
@@ -135,6 +147,7 @@ test("file planner and streamed rewrite match the in-memory plan", () => {
     const result = planSessionFile(snapshot, "leaf");
     assert.ok(expected.ok && result.ok);
     const { selection, ...summary } = result.plan;
+    assert.ok(summary.carriedIds.includes("system"));
     const { lines, ...expectedSummary } = expected.plan;
     assert.deepEqual(summary, {
       ...expectedSummary,

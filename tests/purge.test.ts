@@ -87,12 +87,8 @@ const parentsOfLines = (lines: readonly string[]): [string, string | null][] =>
     return [parsed.id, parsed.parentId];
   });
 
-/**
- * Reference implementation of pi's `buildSessionPath` + `buildContextEntries`
- * (packages/coding-agent/src/core/session-manager.ts, pi 0.85.1). The tests use
- * it to prove that /purge leaves the context pi rebuilds from the file intact.
- */
-const piContextIds = (text: string, leafId: string | null): string[] => {
+/** Reference implementation of pi's `buildSessionPath`. */
+const piPath = (text: string, leafId: string | null): SessionEntry[] => {
   const { records } = parseSessionJsonl(text);
   const byId = new Map(records.map((record) => [record.entry.id, record.entry]));
   const leaf = leafId === null ? undefined : (byId.get(leafId) ?? records.at(-1)?.entry);
@@ -102,8 +98,12 @@ const piContextIds = (text: string, leafId: string | null): string[] => {
     path.push(current);
     current = current.parentId === null ? undefined : byId.get(current.parentId);
   }
-  path.reverse();
+  return path.reverse();
+};
 
+/** Reference implementation of pi 1.8.0's `buildContextEntries`. */
+const piContextIds = (text: string, leafId: string | null): string[] => {
+  const path = piPath(text, leafId);
   let compactionIndex = -1;
   for (let index = 0; index < path.length; index += 1) {
     if (path[index]?.type === "compaction") compactionIndex = index;
@@ -116,7 +116,15 @@ const piContextIds = (text: string, leafId: string | null): string[] => {
   for (let index = 0; index < compactionIndex; index += 1) {
     const entry = path[index] as SessionEntry;
     if (entry.id === compaction.firstKeptEntryId) foundFirstKept = true;
-    if (foundFirstKept) context.push(entry.id);
+    if (
+      foundFirstKept &&
+      !(
+        entry.type === "message" &&
+        (entry.message as { role?: string })?.role === "system"
+      )
+    ) {
+      context.push(entry.id);
+    }
   }
   for (const entry of path.slice(compactionIndex + 1)) context.push(entry.id);
   return context;
@@ -124,16 +132,7 @@ const piContextIds = (text: string, leafId: string | null): string[] => {
 
 /** Reference implementation of pi's `getSessionContextSettings`. */
 const piSettings = (text: string, leafId: string | null) => {
-  const { records } = parseSessionJsonl(text);
-  const byId = new Map(records.map((record) => [record.entry.id, record.entry]));
-  const path: SessionEntry[] = [];
-  let current: SessionEntry | undefined = leafId === null ? undefined : byId.get(leafId);
-  while (current) {
-    path.push(current);
-    current = current.parentId === null ? undefined : byId.get(current.parentId);
-  }
-  path.reverse();
-
+  const path = piPath(text, leafId);
   let thinkingLevel = "off";
   let model: string | null = null;
   for (const entry of path) {
@@ -152,10 +151,71 @@ const piSettings = (text: string, leafId: string | null) => {
   return { thinkingLevel, model };
 };
 
+interface ToolDeclaration {
+  name: string;
+  description?: string;
+  parameters?: Record<string, unknown>;
+}
+
+interface SystemMessage {
+  role: "system";
+  toolsAdded?: ToolDeclaration[];
+  toolsRemoved?: { name: string }[];
+}
+
+/** Pi 1.8.0 restores tools from raw branch messages, not compaction checkpoints. */
+const piRawSystemMessages = (text: string, leafId: string | null): SystemMessage[] =>
+  piPath(text, leafId).flatMap((entry) => {
+    const message = entry.message as SystemMessage | undefined;
+    return entry.type === "message" && message?.role === "system" ? [message] : [];
+  });
+
+/** Reproduce getCurrentTools and the mentioned-name set in _restoreToolsFromTranscript. */
+const piToolLoadout = (text: string, leafId: string | null) => {
+  const messages = piRawSystemMessages(text, leafId);
+  const active = new Map<string, ToolDeclaration>();
+  const mentioned = new Set<string>();
+  for (const message of messages) {
+    for (const tool of message.toolsRemoved ?? []) {
+      mentioned.add(tool.name);
+      active.delete(tool.name);
+    }
+    for (const tool of message.toolsAdded ?? []) {
+      mentioned.add(tool.name);
+      active.set(tool.name, tool);
+    }
+  }
+  return {
+    recorded: messages.length > 0,
+    active: [...active.values()],
+    mentioned: [...mentioned],
+  };
+};
+
 const contextIsPreserved = (text: string, purged: string, leafId: string): void => {
   assert.deepEqual(piContextIds(purged, leafId), piContextIds(text, leafId));
   assert.deepEqual(piSettings(purged, leafId), piSettings(text, leafId));
+  assert.deepEqual(
+    piRawSystemMessages(purged, leafId),
+    piRawSystemMessages(text, leafId),
+  );
+  assert.deepEqual(piToolLoadout(purged, leafId), piToolLoadout(text, leafId));
 };
+
+const systemLine = (
+  id: string,
+  parentId: string | null,
+  extra: Record<string, unknown> = {},
+) =>
+  entryLine("message", id, parentId, {
+    message: { role: "system", content: "", timestamp: 1, ...extra },
+  });
+
+const tool = (name: string, description = name): ToolDeclaration => ({
+  name,
+  description,
+  parameters: { type: "object" },
+});
 
 test("parseSessionJsonl keeps the header verbatim and skips empty lines", () => {
   const parsed = parseSessionJsonl(`\n${HEADER}\n\n${messageLine("u1", null, "user")}\n`);
@@ -322,6 +382,77 @@ test("a compaction with an embedded retained tail keeps the tail pi rebuilds", (
   assert.equal(keptCompaction.parentId, "a1");
   contextIsPreserved(text, purged, "a2");
   assert.deepEqual(piContextIds(purged, "a2"), ["cmp", "a1", "u2", "a2"]);
+});
+
+test("preserves the raw system message history used to restore tools on resume", () => {
+  const initial = [tool("read"), tool("bash"), tool("disabled-extension")];
+  const updatedRead = tool("read", "Updated schema declaration");
+  const edit = tool("edit");
+  const checkpoint = {
+    role: "system",
+    content: "",
+    sections: { prompt: "updated" },
+    toolsAdded: [updatedRead, edit],
+    timestamp: 1,
+  };
+  const text = sessionFile(
+    systemLine("s0", null, { sections: { prompt: "initial" }, toolsAdded: initial }),
+    messageLine("u0", "s0", "user"),
+    systemLine("s1", "u0", {
+      toolsRemoved: [{ name: "disabled-extension" }, { name: "read" }],
+      toolsAdded: [updatedRead],
+    }),
+    systemLine("abandoned", "u0", { toolsAdded: [tool("branch-only")] }),
+    systemLine("s2", "s1", { sections: { prompt: "updated" } }),
+    messageLine("tail", "s2", "user"),
+    systemLine("s3", "tail", { toolsRemoved: [{ name: "bash" }], toolsAdded: [edit] }),
+    compactionLine("cmp", "s3", { firstKeptEntryId: "tail", systemMessage: checkpoint }),
+    systemLine("s4", "cmp", {
+      toolsRemoved: [{ name: "read" }],
+      toolsAdded: [tool("write")],
+    }),
+    messageLine("leaf", "s4", "user"),
+  );
+  const plan = planOf(text, "leaf");
+  assert.deepEqual(idsOfLines(plan.lines), [
+    "s0",
+    "s1",
+    "s2",
+    "tail",
+    "s3",
+    "cmp",
+    "s4",
+    "leaf",
+  ]);
+  assert.deepEqual(plan.carriedIds, ["s0", "s1", "s2"]);
+  const purged = renderSessionFile(plan.lines);
+  contextIsPreserved(text, purged, "leaf");
+  assert.deepEqual(piContextIds(purged, "leaf"), ["cmp", "tail", "s4", "leaf"]);
+  assert.deepEqual(piToolLoadout(purged, "leaf"), {
+    recorded: true,
+    active: [edit, tool("write")],
+    mentioned: ["read", "bash", "disabled-extension", "edit", "write"],
+  });
+  assert.equal(refusalOf(purged, "leaf"), "nothing-to-remove");
+});
+
+test("preserves prompt-only system messages that represent an intentionally empty tool loadout", () => {
+  const text = sessionFile(
+    systemLine("sys", null, { sections: { prompt: "no tools" } }),
+    messageLine("old", "sys", "user"),
+    compactionLine("cmp", "old", { firstKeptEntryId: "cmp" }),
+    messageLine("leaf", "cmp", "user"),
+  );
+  const plan = planOf(text, "leaf");
+  assert.deepEqual(idsOfLines(plan.lines), ["sys", "cmp", "leaf"]);
+  assert.deepEqual(plan.warnings, []);
+  const purged = renderSessionFile(plan.lines);
+  contextIsPreserved(text, purged, "leaf");
+  assert.deepEqual(piToolLoadout(purged, "leaf"), {
+    recorded: true,
+    active: [],
+    mentioned: [],
+  });
 });
 
 test("branches appended after the compaction survive", () => {

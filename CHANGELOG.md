@@ -4,6 +4,11 @@ Release notes are maintained in English. When a release is prepared, the `Unrele
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-08
+
+- Fixed tools disappearing on resume after `/purge` in recent pi versions. Preserve every raw system message on the active branch, including tool declarations, removals and prompt updates, so the original loadout can be replayed even after compaction.
+- Recognize retain-none compaction checkpoints without reporting a missing retained range.
+
 ## [1.1.1] - 2026-12-07
 
 - Fixed `/purge` failing on sessions larger than Node.js's roughly 512 MiB string limit. Planning indexes only entry metadata, while reading, rewriting and verification process the file line by line.
